@@ -326,6 +326,15 @@ func main() {
 		log.Fatalf("configuration error: %v", err)
 	}
 
+	rawTable := strings.TrimSpace(os.Getenv("ORACLE_TABLE"))
+	var tableRef string
+	if rawTable != "" {
+		tableRef, err = formatTableRef(rawTable)
+		if err != nil {
+			log.Fatalf("configuration error: %v", err)
+		}
+	}
+
 	db, err := sql.Open("oracle", dsn)
 	if err != nil {
 		log.Fatalf("failed to open oracle connection: %v", err)
@@ -336,11 +345,13 @@ func main() {
 	db.SetMaxIdleConns(concurrency)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	pingCtx, pingCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err = db.PingContext(pingCtx)
-	pingCancel()
-	if err != nil {
-		log.Fatalf("failed to ping oracle database: %v", err)
+	if tableRef == "" {
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = db.PingContext(pingCtx)
+		pingCancel()
+		if err != nil {
+			log.Fatalf("failed to ping oracle database: %v", err)
+		}
 	}
 
 	durationLabel := "unlimited"
@@ -352,23 +363,11 @@ func main() {
 		fetchRowsLabel = strconv.Itoa(fetchRows)
 	}
 
-	discoverCtx, discoverCancel := context.WithTimeout(context.Background(), 45*time.Second)
-	rawTable := strings.TrimSpace(os.Getenv("ORACLE_TABLE"))
-	var tableRef string
-	if rawTable != "" {
-		tableRef, err = formatTableRef(rawTable)
-		if err != nil {
-			discoverCancel()
-			log.Fatalf("configuration error: %v", err)
-		}
-		colCount, _, err := probeTableReadable(discoverCtx, db, tableRef)
-		discoverCancel()
-		if err != nil {
-			log.Fatalf("failed to probe table %s: %v", tableRef, err)
-		}
-		fmt.Printf("target table (from ORACLE_TABLE): %s | columns=%d | fetch_rows=%s | concurrency=%d | duration=%s\n",
-			tableRef, colCount, fetchRowsLabel, concurrency, durationLabel)
+	if tableRef != "" {
+		fmt.Printf("target table (from ORACLE_TABLE): %s | fetch_rows=%s | concurrency=%d | duration=%s\n",
+			tableRef, fetchRowsLabel, concurrency, durationLabel)
 	} else {
+		discoverCtx, discoverCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		cand, colCount, err := discoverWidestReadableTable(discoverCtx, db)
 		discoverCancel()
 		if err != nil {
