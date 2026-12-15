@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -20,9 +21,11 @@ import (
 )
 
 const (
+	defaultConcurrency     = 16
 	defaultPrefetchRows    = 2000
 	defaultMinDiscoverRows = 10000
 	rowFlushBatch          = 1024
+	defaultPingTimeout     = 15 * time.Second
 )
 
 type tableCandidate struct {
@@ -253,6 +256,30 @@ func parsePositiveIntEnv(getenv func(string) string, key string, def int) (int, 
 	return v, nil
 }
 
+func parseConcurrencyEnv(getenv func(string) string) (int, bool, error) {
+	raw := strings.TrimSpace(getenv("ORACLE_CONCURRENCY"))
+	if raw == "" {
+		return defaultConcurrency, false, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, false, fmt.Errorf("invalid ORACLE_CONCURRENCY %q: must be a positive integer", raw)
+	}
+	return v, true, nil
+}
+
+func parseSessionsPerUserLimit(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "UNLIMITED") || strings.EqualFold(trimmed, "DEFAULT") {
+		return 0, false
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 func parseNonNegativeIntEnv(getenv func(string) string, key string, def int) (int, error) {
 	raw := strings.TrimSpace(getenv(key))
 	if raw == "" {
@@ -445,6 +472,53 @@ func resolveCurrentUser(ctx context.Context, db *sql.DB) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(user), nil
+}
+
+func querySessionsPerUserLimitSQL(ctx context.Context, db *sql.DB, query string) (int, string, bool, error) {
+	var rawLimit sql.NullString
+	if err := db.QueryRowContext(ctx, query).Scan(&rawLimit); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, "", false, nil
+		}
+		return 0, "", false, err
+	}
+	trimmed := strings.TrimSpace(rawLimit.String)
+	limit, _ := parseSessionsPerUserLimit(trimmed)
+	return limit, trimmed, true, nil
+}
+
+func querySessionsPerUserLimit(ctx context.Context, db *sql.DB) (int, string, error) {
+	const dbaProfilesQuery = `
+SELECT CASE WHEN UPPER(p.limit) = 'DEFAULT' THEN d.limit ELSE p.limit END
+FROM user_users u
+JOIN dba_profiles p
+  ON p.profile = u.profile
+ AND p.resource_name = 'SESSIONS_PER_USER'
+LEFT JOIN dba_profiles d
+  ON d.profile = 'DEFAULT'
+ AND d.resource_name = 'SESSIONS_PER_USER'`
+	const userLimitsQuery = `SELECT limit FROM user_resource_limits WHERE resource_name = 'SESSIONS_PER_USER'`
+
+	dbaCtx, dbaCancel := context.WithTimeout(ctx, 15*time.Second)
+	limit, raw, found, dbaErr := querySessionsPerUserLimitSQL(dbaCtx, db, dbaProfilesQuery)
+	dbaCancel()
+	if dbaErr == nil && found {
+		return limit, raw, nil
+	}
+
+	userCtx, userCancel := context.WithTimeout(ctx, 30*time.Second)
+	limit, raw, found, userErr := querySessionsPerUserLimitSQL(userCtx, db, userLimitsQuery)
+	userCancel()
+	if userErr == nil {
+		if found {
+			return limit, raw, nil
+		}
+		return 0, "", nil
+	}
+	if dbaErr != nil {
+		return 0, "", fmt.Errorf("dba_profiles: %v; user_resource_limits: %w", dbaErr, userErr)
+	}
+	return 0, "", userErr
 }
 
 func resolveNonLobColumns(ctx context.Context, db *sql.DB, owner, table string) (string, int, error) {
@@ -788,15 +862,73 @@ func runWorker(ctx context.Context, db *sql.DB, cfg workerConfig, counters *benc
 	}
 }
 
+type cliOptions struct {
+	Ping bool
+}
+
+// parseCLIOptions parses command line flags. Positional arguments (e.g. an env name
+// forwarded by wrapper scripts) are ignored, and flags may appear anywhere.
+func parseCLIOptions(args []string) (cliOptions, error) {
+	var opts cliOptions
+	fs := flag.NewFlagSet("oracle-bench", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.BoolVar(&opts.Ping, "ping", false, "only run a single db.Ping (connectivity check) and exit; skips the benchmark")
+
+	var flagArgs []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return cliOptions{}, err
+	}
+	return opts, nil
+}
+
+func runPing(ctx context.Context, db *sql.DB, timeout time.Duration) (time.Duration, error) {
+	pingCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	err := db.PingContext(pingCtx)
+	return time.Since(start), err
+}
+
 func main() {
 	log.SetFlags(0)
+
+	opts, err := parseCLIOptions(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 
 	connCfg, err := parseConnConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
 
-	concurrency, err := parsePositiveIntEnv(os.Getenv, "ORACLE_CONCURRENCY", 16)
+	if opts.Ping {
+		pingSigCtx, pingStop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer pingStop()
+
+		pingDB, err := openOracleDB(connCfg)
+		if err != nil {
+			log.Fatalf("failed to open oracle connection: %v", err)
+		}
+		defer pingDB.Close()
+
+		elapsed, err := runPing(pingSigCtx, pingDB, defaultPingTimeout)
+		if err != nil {
+			log.Fatalf("ping failed | driver=%s | elapsed=%s | error=%v", driverName(), elapsed.Round(time.Millisecond), err)
+		}
+		fmt.Printf("ping ok | driver=%s | elapsed=%s\n", driverName(), elapsed.Round(time.Millisecond))
+		return
+	}
+
+	concurrency, concurrencyExplicit, err := parseConcurrencyEnv(os.Getenv)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
@@ -838,24 +970,60 @@ func main() {
 		}
 	}
 
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	db, err := openOracleDB(connCfg)
 	if err != nil {
 		log.Fatalf("failed to open oracle connection: %v", err)
 	}
 	defer db.Close()
 
-	db.SetMaxOpenConns(concurrency)
-	db.SetMaxIdleConns(concurrency)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
+	// NOTE: the benchmark flow must not use db.Ping*: some environments (e.g. UAT) block the
+	// Oracle ping packet. Use the standalone -ping option for a ping-only check.
+	// Warm up with a regular pooled connection instead.
 	if tableRef == "" {
-		pingCtx, pingCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err = db.PingContext(pingCtx)
-		pingCancel()
-		if err != nil {
-			log.Fatalf("failed to ping oracle database: %v", err)
+		dialCtx, dialCancel := context.WithTimeout(sigCtx, 15*time.Second)
+		conn, dialErr := db.Conn(dialCtx)
+		dialCancel()
+		if dialErr != nil {
+			log.Fatalf("failed to connect to oracle database: %v", dialErr)
+		}
+		_ = conn.Close()
+	}
+
+	if !concurrencyExplicit {
+		connOK := true
+		if tableRef != "" {
+			dialCtx, dialCancel := context.WithTimeout(sigCtx, 15*time.Second)
+			conn, dialErr := db.Conn(dialCtx)
+			dialCancel()
+			if dialErr != nil {
+				connOK = false
+				fmt.Fprintf(os.Stderr, "warning: failed to connect while querying SESSIONS_PER_USER (%v); falling back to default concurrency=%d\n", dialErr, defaultConcurrency)
+			} else {
+				_ = conn.Close()
+			}
+		}
+		if connOK {
+			limitStart := time.Now()
+			sessionsLimit, rawLimit, limitErr := querySessionsPerUserLimit(sigCtx, db)
+			if limitErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to query SESSIONS_PER_USER after %s (%v); falling back to default concurrency=%d\n",
+					time.Since(limitStart).Round(time.Millisecond), limitErr, defaultConcurrency)
+			} else if sessionsLimit > 0 {
+				concurrency = sessionsLimit
+				fmt.Printf("auto-detected concurrency=%d (from SESSIONS_PER_USER=%s)\n", concurrency, rawLimit)
+			} else if rawLimit != "" {
+				fmt.Printf("SESSIONS_PER_USER=%s; using default concurrency=%d\n", rawLimit, defaultConcurrency)
+			}
 		}
 	}
+
+	db.SetMaxOpenConns(concurrency)
+	db.SetMaxIdleConns(concurrency)
 
 	durationLabel := "unlimited"
 	if duration > 0 {
@@ -931,9 +1099,6 @@ func main() {
 
 	var counters benchCounters
 	var chunkSeq atomic.Uint64
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	var ctx context.Context
 	var cancel context.CancelFunc
