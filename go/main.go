@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	defaultConcurrency     = 16
 	defaultPrefetchRows    = 2000
 	defaultMinDiscoverRows = 10000
 	rowFlushBatch          = 1024
@@ -253,6 +254,30 @@ func parsePositiveIntEnv(getenv func(string) string, key string, def int) (int, 
 	return v, nil
 }
 
+func parseConcurrencyEnv(getenv func(string) string) (int, bool, error) {
+	raw := strings.TrimSpace(getenv("ORACLE_CONCURRENCY"))
+	if raw == "" {
+		return defaultConcurrency, false, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, false, fmt.Errorf("invalid ORACLE_CONCURRENCY %q: must be a positive integer", raw)
+	}
+	return v, true, nil
+}
+
+func parseSessionsPerUserLimit(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "UNLIMITED") || strings.EqualFold(trimmed, "DEFAULT") {
+		return 0, false
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 func parseNonNegativeIntEnv(getenv func(string) string, key string, def int) (int, error) {
 	raw := strings.TrimSpace(getenv(key))
 	if raw == "" {
@@ -445,6 +470,23 @@ func resolveCurrentUser(ctx context.Context, db *sql.DB) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(user), nil
+}
+
+func querySessionsPerUserLimit(ctx context.Context, db *sql.DB) (int, string, error) {
+	const query = `SELECT limit FROM user_resource_limits WHERE resource_name = 'SESSIONS_PER_USER'`
+	var rawLimit sql.NullString
+	if err := db.QueryRowContext(ctx, query).Scan(&rawLimit); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, "", nil
+		}
+		return 0, "", err
+	}
+	trimmed := strings.TrimSpace(rawLimit.String)
+	limit, ok := parseSessionsPerUserLimit(trimmed)
+	if !ok {
+		return 0, trimmed, nil
+	}
+	return limit, trimmed, nil
 }
 
 func resolveNonLobColumns(ctx context.Context, db *sql.DB, owner, table string) (string, int, error) {
@@ -796,7 +838,7 @@ func main() {
 		log.Fatalf("configuration error: %v", err)
 	}
 
-	concurrency, err := parsePositiveIntEnv(os.Getenv, "ORACLE_CONCURRENCY", 16)
+	concurrency, concurrencyExplicit, err := parseConcurrencyEnv(os.Getenv)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
@@ -844,8 +886,6 @@ func main() {
 	}
 	defer db.Close()
 
-	db.SetMaxOpenConns(concurrency)
-	db.SetMaxIdleConns(concurrency)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
 	if tableRef == "" {
@@ -856,6 +896,23 @@ func main() {
 			log.Fatalf("failed to ping oracle database: %v", err)
 		}
 	}
+
+	if !concurrencyExplicit {
+		limitCtx, limitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		sessionsLimit, rawLimit, limitErr := querySessionsPerUserLimit(limitCtx, db)
+		limitCancel()
+		if limitErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to query SESSIONS_PER_USER (%v); falling back to default concurrency=%d\n", limitErr, defaultConcurrency)
+		} else if sessionsLimit > 0 {
+			concurrency = sessionsLimit
+			fmt.Printf("auto-detected concurrency=%d (from SESSIONS_PER_USER=%s)\n", concurrency, rawLimit)
+		} else if rawLimit != "" {
+			fmt.Printf("SESSIONS_PER_USER=%s; using default concurrency=%d\n", rawLimit, defaultConcurrency)
+		}
+	}
+
+	db.SetMaxOpenConns(concurrency)
+	db.SetMaxIdleConns(concurrency)
 
 	durationLabel := "unlimited"
 	if duration > 0 {
